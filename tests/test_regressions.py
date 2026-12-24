@@ -4,6 +4,7 @@ Each test references the finding it guards against (C1, C2, H2, M2, M3, M5,
 and the v0.3.1 hardening items V1, V3, V4).
 """
 import asyncio
+import gc
 import json
 
 import pytest
@@ -459,3 +460,172 @@ async def test_paused_queue_resumes_after_status_key_expires(fake_redis):
 
     await mtask.workers["alive"].stop(graceful=True, timeout=2)
     await mtask.workers["paused"].stop(graceful=True, timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_pause_queue_is_idempotent_when_already_paused(fake_redis):
+    """Re-pausing a queue whose worker was already stopped must not raise."""
+    mtask = make_mtask(fake_redis)
+    mtask.shutdown_timeout = 2
+
+    @mtask.agent(queue_name="q")
+    async def handler(**kwargs):
+        pass
+
+    mtask.start_worker("q")
+    await asyncio.sleep(0.05)
+    assert "q" in mtask.workers
+
+    await mtask.pause_queue("q", duration=300)
+    assert "q" not in mtask.workers
+    assert mtask.queue_status.get("q") == "Paused"
+
+    # Worker was popped by _finalize_pause; a second pause must be a no-op.
+    await mtask.pause_queue("q", duration=300)
+    assert "q" not in mtask.workers
+    assert mtask.queue_status.get("q") == "Paused"
+
+
+@pytest.mark.asyncio
+async def test_pause_queue_unknown_queue_still_raises(fake_redis):
+    """A queue that was never registered on this instance is still an error."""
+    mtask = make_mtask(fake_redis)
+
+    @mtask.agent(queue_name="q")
+    async def handler(**kwargs):
+        pass
+
+    mtask.start_worker("q")
+    await asyncio.sleep(0.05)
+
+    with pytest.raises(mTaskError, match="Queue 'missing' not found."):
+        await mtask.pause_queue("missing", duration=30)
+
+    await mtask.workers["q"].stop(graceful=True, timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_run_with_timeout_cancellation_cancels_inner_coro_task(fake_redis):
+    """Cancelling the waiter must cancel the inner handler task, not detach it."""
+    mtask = make_mtask(fake_redis)
+    worker = make_worker(mtask)
+    started = asyncio.Event()
+    inner_cancelled = asyncio.Event()
+    leaked = []
+
+    async def handler():
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            inner_cancelled.set()
+            raise
+        leaked.append("finished")
+        return "done"
+
+    loop = asyncio.get_running_loop()
+    never_retrieved = []
+    previous_handler = loop.get_exception_handler()
+
+    def capture_exception(loop, context):
+        message = context.get("message", "")
+        if "never retrieved" in message or "never retrieved" in str(context.get("exception", "")):
+            never_retrieved.append(context)
+        if previous_handler is not None:
+            previous_handler(loop, context)
+        else:
+            loop.default_exception_handler(context)
+
+    loop.set_exception_handler(capture_exception)
+    try:
+        waiter = asyncio.create_task(worker._run_with_timeout(handler(), timeout=30))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        await asyncio.wait_for(inner_cancelled.wait(), timeout=2)
+        # Give the loop a turn so a detached inner task would surface.
+        await asyncio.sleep(0)
+        pending_inner = [
+            t for t in asyncio.all_tasks()
+            if t is not asyncio.current_task() and not t.done()
+        ]
+        assert inner_cancelled.is_set()
+        assert leaked == []
+        assert worker._detached_tasks == set()
+        assert pending_inner == []
+        assert never_retrieved == []
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+async def test_run_with_timeout_cancellation_retrieves_inner_exception(fake_redis):
+    """If the inner task raises while the waiter is cancelled, the exception is retrieved."""
+    mtask = make_mtask(fake_redis)
+    worker = make_worker(mtask)
+    started = asyncio.Event()
+
+    async def handler():
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise RuntimeError("handler failed during cancel")
+
+    loop = asyncio.get_running_loop()
+    never_retrieved = []
+    previous_handler = loop.get_exception_handler()
+
+    def capture_exception(loop, context):
+        message = context.get("message", "")
+        if "never retrieved" in message:
+            never_retrieved.append(context)
+        if previous_handler is not None:
+            previous_handler(loop, context)
+        else:
+            loop.default_exception_handler(context)
+
+    loop.set_exception_handler(capture_exception)
+    try:
+        waiter = asyncio.create_task(worker._run_with_timeout(handler(), timeout=30))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        # Force GC of any detached task that nobody awaited.
+        gc.collect()
+        await asyncio.sleep(0)
+        assert never_retrieved == []
+        assert worker._detached_tasks == set()
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+async def test_run_with_timeout_still_propagates_handler_errors(fake_redis):
+    """Normal handler failures must still surface through _run_with_timeout."""
+    mtask = make_mtask(fake_redis)
+    worker = make_worker(mtask)
+
+    async def handler():
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await worker._run_with_timeout(handler(), timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_run_with_timeout_still_times_out(fake_redis):
+    """Timeout behaviour is unchanged: TimeoutError after cancelling the handler."""
+    mtask = make_mtask(fake_redis)
+    worker = make_worker(mtask)
+    worker.cancel_grace_period = 0.2
+
+    async def handler():
+        await asyncio.sleep(30)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await worker._run_with_timeout(handler(), timeout=0.1)

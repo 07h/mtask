@@ -1459,24 +1459,68 @@ class Worker:
             return await coro
 
         coro_task = asyncio.ensure_future(coro)
-        done, _ = await asyncio.wait({coro_task}, timeout=timeout)
-        if coro_task in done:
-            # Propagate result/exception
-            return coro_task.result()
+        try:
+            done, _ = await asyncio.wait({coro_task}, timeout=timeout)
+            if coro_task in done:
+                # Propagate result/exception
+                return coro_task.result()
 
-        coro_task.cancel()
-        # Give the task a short window to honour the cancellation
-        await asyncio.wait({coro_task}, timeout=self.cancel_grace_period)
+            coro_task.cancel()
+            # Give the task a short window to honour the cancellation
+            await asyncio.wait({coro_task}, timeout=self.cancel_grace_period)
+            if not coro_task.done():
+                self.logger.warning(
+                    "Task did not stop within %.1fs grace after timeout; "
+                    "detaching it so the worker slot is freed (it may keep "
+                    "running in the background).",
+                    self.cancel_grace_period,
+                )
+                self._detached_tasks.add(coro_task)
+                coro_task.add_done_callback(self._detached_tasks.discard)
+            raise asyncio.TimeoutError
+        except asyncio.CancelledError:
+            # The waiter (process_task / worker.stop) was cancelled, e.g.
+            # pause_queue after shutdown_timeout. Cancel the inner handler
+            # task too so it cannot keep running detached in the background.
+            await self._cancel_inner_coro_task(coro_task)
+            raise
+
+    @staticmethod
+    def _retrieve_task_exception(task: asyncio.Task) -> None:
+        """Consume a finished task's exception so asyncio does not log it."""
+        if not task.done() or task.cancelled():
+            return
+        try:
+            task.exception()
+        except asyncio.CancelledError:
+            pass
+
+    async def _cancel_inner_coro_task(self, coro_task: asyncio.Task) -> None:
+        """Cancel ``coro_task`` and drain it, or detach with exception retrieval."""
         if not coro_task.done():
-            self.logger.warning(
-                "Task did not stop within %.1fs grace after timeout; "
-                "detaching it so the worker slot is freed (it may keep "
-                "running in the background).",
-                self.cancel_grace_period,
-            )
-            self._detached_tasks.add(coro_task)
-            coro_task.add_done_callback(self._detached_tasks.discard)
-        raise asyncio.TimeoutError
+            coro_task.cancel()
+            try:
+                await asyncio.wait(
+                    {coro_task}, timeout=self.cancel_grace_period
+                )
+            except asyncio.CancelledError:
+                pass
+        if coro_task.done():
+            self._retrieve_task_exception(coro_task)
+            return
+        self.logger.warning(
+            "Task did not stop within %.1fs grace after cancellation; "
+            "detaching it so the worker slot is freed (it may keep "
+            "running in the background).",
+            self.cancel_grace_period,
+        )
+        self._detached_tasks.add(coro_task)
+
+        def _on_done(task: asyncio.Task) -> None:
+            self._detached_tasks.discard(task)
+            self._retrieve_task_exception(task)
+
+        coro_task.add_done_callback(_on_done)
 
     async def process_task(self, task: Dict[str, Any], worker_id: int):
         queue_name = task["name"]
@@ -3367,6 +3411,18 @@ class mTask:
             self.logger.error(f"Failed to get status for queue '{queue_name}': {e}")
             return "Unknown"
 
+    async def _queue_is_already_paused(self, queue_name: str) -> bool:
+        """Return True if this instance registered ``queue_name`` and it is paused.
+
+        Pause removes the worker from ``self.workers``, so callers cannot use
+        that map alone to distinguish "already paused" from "unknown queue".
+        """
+        if queue_name not in self.task_registry:
+            return False
+        if self.queue_status.get(queue_name) == "Paused":
+            return True
+        return await self._get_queue_status(queue_name) == "Paused"
+
     async def pause_queue(self, queue_name: str, duration: int):
         # Validate parameters
         if duration <= 0:
@@ -3375,6 +3431,12 @@ class mTask:
             raise ValueError("queue_name must be a non-empty string")
         
         if queue_name not in self.workers:
+            # _finalize_pause pops the worker, so a second pause_queue()
+            # call must not treat an already-paused registered queue as
+            # unknown. Genuinely unregistered names still raise.
+            if await self._queue_is_already_paused(queue_name):
+                self.logger.warning(f"Queue '{queue_name}' is already paused.")
+                return
             self.logger.error(f"Queue '{queue_name}' not found.")
             raise mTaskError(f"Queue '{queue_name}' not found.")
 
